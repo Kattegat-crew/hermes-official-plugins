@@ -78,17 +78,35 @@ def run_sdk4_v2_wire_contract() -> None:
     pin_fleet_retries()
     client = adapter.LegacyIngestionClient(api)
     trace_id = client.create_trace_id(seed="session-placeholder::turn-placeholder")
+    private_profile_marker = "fixture.private-profile"
     worker = adapter._DELIVERY_WORKER
     with worker._condition:
         root = client.start_observation(
             trace_context={"trace_id": trace_id, "session_id": "session-placeholder"},
-            name="Hermes turn", as_type="chain", input="private input",
+            name=f"Hermes turn [{private_profile_marker}]", as_type="chain", input="private input",
             metadata={"platform": "telegram", "provider": "openai", "model": "gpt-4.1"},
         )
         generation = root.start_observation(name="private generation name", as_type="generation",
                                             input="private messages", model="gpt-4.1",
                                             model_parameters={"temperature": 0.4, "api_key": "sk-lf-test-only"})
         generation.update(output="private output", usage_details={"input": 4, "output": 3},
+                          model="providers/served-model",
+                          metadata={
+                              "hermes_model_requested": "gpt-4.1",
+                              "hermes_model_requested_source": "request_hook_model",
+                              "hermes_model_effective": "providers/served-model",
+                              "hermes_model_effective_source": "response_model",
+                              "hermes_cache_read_tokens": "0",
+                              "hermes_cache_read_tokens_status": "reported",
+                              "hermes_cache_write_tokens": "12",
+                              "hermes_cache_write_tokens_status": "reported",
+                              "hermes_estimated_cost_usd": "0.0006",
+                              "hermes_estimated_cost_status": "reported",
+                              "hermes_usage_source": "response_usage",
+                              "unapproved": "private-extra-metadata-marker",
+                              "provider_cost": "provider-cost-marker",
+                              "langfuse_calculated_cost": "langfuse-cost-marker",
+                          },
                           cost_details={"input": 0.2}, status_message="private error")
         generation.end()
         root.end()
@@ -112,10 +130,10 @@ def run_sdk4_v2_wire_contract() -> None:
     for event in events:
         assert set(event) == {"id", "timestamp", "type", "body"}
     expected_body_fields = {
-        "trace-create": {"id", "timestamp", "sessionId", "metadata"},
+        "trace-create": {"id", "timestamp", "name", "sessionId", "metadata"},
         "span-create": {"id", "traceId", "name", "startTime", "metadata"},
         "generation-create": {"id", "traceId", "parentObservationId", "name", "startTime", "model", "modelParameters"},
-        "generation-update": {"id", "traceId", "endTime", "usage", "level"},
+        "generation-update": {"id", "traceId", "endTime", "usage", "level", "model", "metadata"},
         "span-update": {"id", "traceId", "endTime"},
     }
     for event in events:
@@ -123,7 +141,7 @@ def run_sdk4_v2_wire_contract() -> None:
             f"{event['type']} carried unexpected fields: {sorted(set(event['body']) - expected_body_fields[event['type']])}"
         )
     required_body_fields = {
-        "trace-create": {"id", "timestamp"},
+        "trace-create": {"id", "timestamp", "name"},
         "span-create": {"id", "traceId", "name", "startTime"},
         "generation-create": {"id", "traceId", "parentObservationId", "name", "startTime"},
         "generation-update": {"id", "traceId", "endTime", "usage"},
@@ -131,10 +149,29 @@ def run_sdk4_v2_wire_contract() -> None:
     }
     for event in events:
         assert required_body_fields[event["type"]] <= set(event["body"])
+    assert events[0]["body"]["name"] == events[1]["body"]["name"] == "Hermes turn"
+    assert events[2]["body"]["name"] == "Hermes generation"
     assert events[3]["body"]["usage"] == {"input": 4, "output": 3, "total": 7}
+    assert events[3]["body"]["model"] == "providers/served-model"
+    assert events[3]["body"]["metadata"] == {
+        "hermes_model_requested": "gpt-4.1",
+        "hermes_model_requested_source": "request_hook_model",
+        "hermes_model_effective": "providers/served-model",
+        "hermes_model_effective_source": "response_model",
+        "hermes_cache_read_tokens": "0",
+        "hermes_cache_read_tokens_status": "reported",
+        "hermes_cache_write_tokens": "12",
+        "hermes_cache_write_tokens_status": "reported",
+        "hermes_estimated_cost_usd": "0.0006",
+        "hermes_estimated_cost_status": "reported",
+        "hermes_usage_source": "response_usage",
+    }
     assert events[2]["body"]["modelParameters"] == {"temperature": 0.4}
     wire = "\n".join(item.content.decode("utf-8") for item in requests)
-    for private in ("private input", "private generation name", "private messages", "private output", "private error"):
+    for private in (private_profile_marker, "private input", "private generation name",
+                    "private messages", "private output", "private error",
+                    "private-extra-metadata-marker", "provider-cost-marker", "langfuse-cost-marker",
+                    "usageDetails", "costDetails"):
         assert private not in wire
 
 

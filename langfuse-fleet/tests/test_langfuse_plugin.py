@@ -932,11 +932,11 @@ class TestUsageFromSanitizedResponse:
         monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
         observation = object()
         state = mod.TraceState(trace_id="trace-1", root_span=None)
-        state.generations[mod._request_key(1)] = observation
+        state.generations[mod._request_key(1)] = mod.PendingGeneration(observation)
         monkeypatch.setitem(mod._TRACE_STATE, mod._trace_key("task-1", "session-1"), state)
         captured = {}
 
-        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None, cost_details=None):
+        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None, cost_details=None, model=None):
             captured["usage_details"] = usage_details
 
         monkeypatch.setattr(mod, "_end_observation", fake_end_observation)
@@ -1004,9 +1004,12 @@ class TestModelAttribution:
         sys.modules.pop("langfuse_fleet_plugin", None)
         return importlib.import_module("langfuse_fleet_plugin")
 
-    def _client_capturing_generations(self, gens):
+    def _client_capturing_generations(self, gens, updates=None):
         class _Gen:
-            def update(self, **kw): pass
+            def update(self, **kw):
+                if updates is not None:
+                    updates.append(kw)
+
             def end(self, **kw): pass
 
         class _Span:
@@ -1069,7 +1072,7 @@ class TestModelAttribution:
         mod._TRACE_STATE.clear()
 
         seen = {}
-        def fake_usage_and_cost(response, *, provider, api_mode, model, base_url):
+        def fake_usage_and_cost(response, *, provider, api_mode, model, base_url, projection=None):
             seen["model"] = model
             return {"input": 1, "output": 1}, {}
         monkeypatch.setattr(mod, "_usage_and_cost", fake_usage_and_cost)
@@ -1086,7 +1089,7 @@ class TestModelAttribution:
         turn_id = "s:t:turn3"
         key = mod._trace_key("t", "s", turn_id=turn_id)
         state = mod.TraceState(trace_id="x", root_span=_Root())
-        state.generations["1"] = _Gen()
+        state.generations["1"] = mod.PendingGeneration(_Gen())
         mod._TRACE_STATE[key] = state
 
         class _Resp:
@@ -1100,6 +1103,186 @@ class TestModelAttribution:
             assistant_content_chars=2,
         )
         assert seen["model"] == "actual/served-model"
+
+
+    def _capture(self, monkeypatch):
+        mod = self._fresh_plugin()
+        starts, updates = [], []
+        client = self._client_capturing_generations(starts, updates)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        key = {"task_id": "t", "session_id": "s", "turn_id": "turn", "api_call_count": 1}
+        return mod, key, starts, updates
+
+    @pytest.mark.parametrize(
+        "requested,dispatched,served,expected",
+        [
+            (("openrouter", "same"), "same", ("anthropic", "same"),
+             ("openrouter", "same", "anthropic", "same")),
+            (("openai", "alias"), "sent", ("openai", "real"),
+             ("openai", "alias", "openai", "real")),
+            (("openrouter", "alias"), "sent", ("anthropic", "real"),
+             ("openrouter", "alias", "anthropic", "real")),
+            (("openai", "same"), "same", ("openai", "same"),
+             ("openai", "same", "openai", "same")),
+            (("openrouter", "alias"), "sent", (None, None),
+             ("openrouter", "alias", None, "sent")),
+            (("openrouter", "alias"), None, (None, None),
+             ("openrouter", "alias", None, None)),
+            (("", ""), None, ("anthropic", "real"),
+             (None, None, "anthropic", "real")),
+            (("sk-private-marker", "http://person:pass@internal"), "john@example.test",
+             ("https://a:b@x", "sk-lf-model-marker"), (None, None, None, None)),
+        ],
+    )
+    def test_request_and_serving_identity_are_separate(self, monkeypatch, requested, dispatched, served, expected):
+        mod, key, starts, updates = self._capture(monkeypatch)
+        mod.on_pre_llm_request(**key, provider=requested[0], model=requested[1],
+                               request={"body": {"model": dispatched}})
+        mod.on_post_llm_call(**key, provider="post-route-not-serving",
+                             model="post-model-not-proven", response_model=served[1],
+                             response={"upstream_provider": served[0]}, assistant_content_chars=2)
+
+        metadata = updates[-1]["metadata"]
+        assert tuple(metadata.get("hermes_" + field) for field in (
+            "provider_requested", "model_requested", "provider_effective", "model_effective",
+        )) == expected
+        if expected[0]:
+            assert metadata["hermes_provider_requested_source"] == "request_hook_route"
+        if expected[2]:
+            assert metadata["hermes_provider_effective_source"] == "response_upstream"
+        if expected[3]:
+            assert updates[-1]["model"] == expected[3]
+            assert metadata["hermes_model_effective_source"] == (
+                "response_model" if served[1] else "request_body"
+            )
+        else:
+            assert "model" not in updates[-1]
+        assert "post-route-not-serving" not in str(metadata)
+        assert "post-model-not-proven" not in str(metadata)
+        assert "private-marker" not in str(starts + updates)
+        assert "john@example.test" not in str(starts + updates)
+        assert "model-marker" not in str(starts + updates)
+
+    def test_retry_replaces_only_the_pending_attempt_identity(self, monkeypatch):
+        mod, key, starts, updates = self._capture(monkeypatch)
+        mod.on_pre_llm_request(**key, provider="openrouter", model="first",
+                               request={"body": {"model": "sent-first"}})
+        mod.on_api_request_error(**key, retryable=True)
+        mod.on_pre_llm_request(**key, provider="openai", model="retry",
+                               request={"body": {"model": "sent-retry"}})
+        mod.on_post_llm_call(**key, response_model="served-retry",
+                             response={"upstream_provider": "openai"}, assistant_content_chars=2)
+
+        assert len(starts) == 2
+        assert starts[0]["metadata"]["hermes_provider_requested"] == "openrouter"
+        assert starts[0]["metadata"]["hermes_model_requested"] == "first"
+        assert updates[-1]["metadata"]["hermes_provider_requested"] == "openai"
+        assert updates[-1]["metadata"]["hermes_model_requested"] == "retry"
+        assert updates[-1]["metadata"]["hermes_provider_effective"] == "openai"
+        assert updates[-1]["metadata"]["hermes_model_effective"] == "served-retry"
+
+    def test_registered_api_hook_does_not_export_hermes_default_zero(self, monkeypatch):
+        from agent.api_request_hooks import ApiRequestHooksMixin
+
+        mod, key, _, updates = self._capture(monkeypatch)
+        monkeypatch.setattr(mod, "_core_ships_langfuse", lambda: False)
+        hooks = {}
+        mod.register(SimpleNamespace(register_hook=hooks.__setitem__, current_cron_execution=lambda: None, profile_name=""))
+        hooks["pre_api_request"](**key, provider="openrouter", model="alias", api_mode="chat_completions")
+        core = ApiRequestHooksMixin()
+        core.provider, core.api_mode = "openrouter", "chat_completions"
+        response = SimpleNamespace(usage=SimpleNamespace(completion_tokens=7), model="served", provider="anthropic")
+        msg = SimpleNamespace(role="assistant", content="", tool_calls=[])
+        hooks["post_api_request"](
+            **key, provider=core.provider, api_mode=core.api_mode, response_model=response.model,
+            response=core._api_response_payload_for_hook(response, msg, finish_reason="stop"),
+            usage=core._usage_summary_for_api_request_hook(response), assistant_content_chars=2,
+        )
+
+        assert updates[-1]["usage_details"] == {"output": 7}
+        assert updates[-1]["metadata"]["hermes_usage_source"] == "hermes_summary"
+        assert updates[-1]["metadata"]["hermes_provider_effective"] == "anthropic"
+
+    @pytest.mark.parametrize("configured", [None, "otlp"], ids=["default-otlp", "explicit-otlp"])
+    def test_otlp_client_receives_projection_without_legacy_fallback(self, monkeypatch, configured):
+        mod = self._fresh_plugin()
+        starts, updates, constructors = [], [], []
+        sdk = self._client_capturing_generations(starts, updates)
+        monkeypatch.setattr(mod, "Langfuse", lambda **kw: constructors.append(kw) or sdk)
+        monkeypatch.setattr(mod, "create_langfuse_api_client",
+                            lambda **_: pytest.fail("OTLP used the legacy REST constructor"))
+        monkeypatch.setattr(mod, "_secret", lambda name: {
+            "HERMES_LANGFUSE_PUBLIC_KEY": "pk-lf-1234567890abcdef",
+            "HERMES_LANGFUSE_SECRET_KEY": "sk-lf-1234567890abcdef",
+        }.get(name, ""))
+        if configured:
+            monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", configured)
+        else:
+            monkeypatch.delenv("HERMES_LANGFUSE_TRANSPORT", raising=False)
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "metadata")
+
+        key = {"task_id": "offline-otlp", "api_call_count": 1}
+        marker = "private-otlp-marker@example.test"
+        mod.on_pre_llm_request(
+            **key, provider="openrouter", model="route-alias",
+            request={"body": {"model": "anthropic/dispatched", "api_key": marker}},
+            request_messages=[{"role": "user", "content": marker}],
+        )
+        mod.on_post_api_request(
+            **key, provider="not-serving", response_model="claude-response",
+            response={"upstream_provider": "anthropic", "assistant_message": {"content": marker}},
+            usage={"input_tokens": 0, "output_tokens": 9, "cache_read_tokens": 7, "cache_write_tokens": 0,
+                   "reasoning_tokens": float("nan"), "estimated_cost": 0, "provider_cost": 42},
+            assistant_content_chars=3,
+        )
+
+        assert len(constructors) == 1
+        assert starts[0]["model"] == "anthropic/dispatched"
+        update = updates[-1]
+        assert update["model"] == "claude-response"
+        assert update["usage_details"] == {"output": 9, "cache_read_input_tokens": 7}
+        assert "cost_details" not in update
+        metadata = update["metadata"]
+        assert metadata["hermes_provider_requested"] == "openrouter"
+        assert metadata["hermes_provider_effective"] == "anthropic"
+        assert metadata["hermes_model_requested"] == "route-alias"
+        assert metadata["hermes_model_effective_source"] == "response_model"
+        assert metadata["hermes_usage_source"] == "hermes_summary"
+        assert metadata["hermes_input_tokens_status"] == metadata["hermes_cache_write_tokens_status"] == "unavailable"
+        assert metadata["hermes_cache_read_tokens"] == "7"
+        assert metadata["hermes_reasoning_tokens_status"] == "invalid"
+        assert not any(key.startswith("hermes_estimated_") for key in metadata)
+        assert marker not in repr(starts + updates)
+
+    def test_invalid_request_identity_is_fail_open(self, monkeypatch, caplog):
+        mod, key, starts, _ = self._capture(monkeypatch)
+        monkeypatch.setenv("HERMES_LANGFUSE_DEBUG", "1")
+
+        class Request(dict):
+            def get(self, *args):
+                raise ValueError("private-request-marker")
+
+        with caplog.at_level(logging.INFO):
+            mod.on_pre_llm_request(**key, provider="openai", model="m", request=Request())
+        assert starts[0]["model"] == "m"
+        assert "hermes_model_effective" not in starts[0]["metadata"]
+        assert "private-request-marker" not in caplog.text
+
+    def test_invalid_raw_usage_is_fail_open_and_never_logged(self, monkeypatch, caplog):
+        mod, key, _, updates = self._capture(monkeypatch)
+        monkeypatch.setenv("HERMES_LANGFUSE_DEBUG", "1")
+
+        class Response:
+            @property
+            def usage(self):
+                raise ValueError("private-usage-marker")
+
+        mod.on_pre_llm_request(**key, provider="openai", model="m")
+        with caplog.at_level(logging.INFO):
+            mod.on_post_llm_call(**key, response=Response(), assistant_content_chars=2)
+        assert updates[-1]["output"]["content"] == "[2 chars]"
+        assert not updates[-1].get("usage_details")
+        assert "private-usage-marker" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1143,11 +1326,11 @@ class TestCostTotal:
         mod = self._fresh_plugin()
         monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
         state = mod.TraceState(trace_id="trace-1", root_span=None)
-        state.generations[mod._request_key(1)] = object()
+        state.generations[mod._request_key(1)] = mod.PendingGeneration(object())
         monkeypatch.setitem(mod._TRACE_STATE, mod._trace_key("task-1", "session-1"), state)
         captured = {}
 
-        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None, cost_details=None):
+        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None, cost_details=None, model=None):
             captured["cost_details"] = cost_details
 
         monkeypatch.setattr(mod, "_end_observation", fake_end_observation)
@@ -1371,7 +1554,7 @@ class TestApiRequestErrorHook:
         gen = _Gen()
         root = _Root()
         state = mod.TraceState(trace_id="t", root_span=root)
-        state.generations[gen_key] = gen
+        state.generations[gen_key] = mod.PendingGeneration(gen)
         mod._TRACE_STATE[task_key] = state
         return gen, root
 
@@ -1621,7 +1804,7 @@ class TestSessionFinalizeHook:
         mod._TRACE_STATE.clear()
         key = mod._trace_key("", "live", turn_id="turn")
         mod._TRACE_STATE[key] = mod.TraceState(trace_id="t", root_span=_Obs(),
-                                               generations={"1": _Obs()})
+                                               generations={"1": mod.PendingGeneration(_Obs())})
         finish = {
             "success": lambda: mod.on_post_llm_call(session_id="live", turn_id="turn", api_call_count=1,
                                                     assistant_response="done"),
@@ -2387,7 +2570,7 @@ class TestCanonicalCostExport:
         monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
         observation = object()
         state = mod.TraceState(trace_id="trace-cost", root_span=None)
-        state.generations[mod._request_key(1)] = observation
+        state.generations[mod._request_key(1)] = mod.PendingGeneration(observation)
         task_key = mod._trace_key("task-cost", "session-cost")
         monkeypatch.setitem(mod._TRACE_STATE, task_key, state)
         captured = {}
@@ -2399,6 +2582,7 @@ class TestCanonicalCostExport:
             metadata=None,
             usage_details=None,
             cost_details=None,
+            model=None,
         ):
             captured["usage_details"] = usage_details
             captured["cost_details"] = cost_details
@@ -2530,6 +2714,30 @@ class TestCanonicalCostExport:
         response_cost, summary_cost = self._run_both_paths(mod, monkeypatch, usage)
         assert response_cost == {"total": 0.01}
         assert summary_cost == {"total": 0.01}
+
+    def test_conflicting_raw_alias_cannot_price_different_buckets(self, monkeypatch):
+        mod = importlib.import_module("langfuse_fleet_plugin")
+        import agent.usage_pricing as pricing
+
+        entry = pricing.PricingEntry(
+            input_cost_per_million=Decimal(1),
+            output_cost_per_million=Decimal(2),
+            cache_read_cost_per_million=Decimal("0.5"),
+            source="custom_contract",
+        )
+        monkeypatch.setattr(pricing, "get_pricing_entry", lambda *_, **__: entry)
+        response = SimpleNamespace(usage={
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cache_read_input_tokens": 30,
+        })
+
+        details, costs = mod._usage_and_cost(
+            response, provider="openrouter", model="priced-model", base_url="", api_mode="chat_completions",
+        )
+        assert details == {"input": 100, "output": 10}
+        assert costs == {}
 
     def test_partial_cache_pricing_exports_no_costs(self, monkeypatch):
         sys.modules.pop("langfuse_fleet_plugin", None)

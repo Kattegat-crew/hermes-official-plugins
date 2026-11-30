@@ -295,7 +295,7 @@ class TestManifestContract:
 
         declaration = read_python_declaration(PLUGIN_ROOT)
         assert declaration.external is True
-        assert declaration.is_member is False, (
+        assert declaration.installs_packages is False, (
             "PM would build langfuse 4.x into the shared venv, where ten profiles run the 2.x plugin"
         )
 

@@ -22,12 +22,18 @@ from typing import Any
 
 try:  # package import (Hermes plugin loader, pytest suite)
     from .fleet_spool import FleetSpool
+    from .telemetry import (
+        _DETAIL_USAGE_FIELDS, _MAX_USAGE_COUNT, _STANDARD_USAGE_FIELDS, _identifier, _identity_label,
+    )
 except ImportError:  # pragma: no cover - loaded standalone (SDK contract script)
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
     from fleet_spool import FleetSpool
     from sdk_env import ensure_sdk_paths
+    from telemetry import (
+        _DETAIL_USAGE_FIELDS, _MAX_USAGE_COUNT, _STANDARD_USAGE_FIELDS, _identifier, _identity_label,
+    )
 
     # Standalone callers (scripts that load this module by path) get the same pinned SDK store
     # the plugin resolves at import time (F5).
@@ -40,14 +46,28 @@ _MAX_BATCH_EVENTS = 128
 _FINISH_WAIT_SECONDS = 0.05
 # The worker's idle wake doubles as the expiry-sweep cadence (02-design.md §3: ~10 min).
 _IDLE_WAKE_SECONDS = 600.0
-_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/@+-]{1,128}$")
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.:/@+ \[\]-]{1,80}$")
-_SECRET_PREFIX = re.compile(r"(?i)^(?:pk-lf-|sk-lf-|sk-|pk_|sk_|gh[pousr]_|github_pat_|xox[baprs]-|bearer\s)")
+_MAX_NAME_LENGTH = 80
+_LLM_CALL_NAME = re.compile(r"LLM call [1-9][0-9]{0,2}")
+_SAFE_NAMES = frozenset({
+    "Hermes turn", "Hermes generation", "Hermes tool", "Hermes subagent", "Hermes observation",
+    "Hermes turn [ragnar]", "Hermes turn [unknown]", "MoA advisor",
+    "Tool: terminal", "Tool: skill_view", "Tool: skill_route",
+})
 _METADATA_KEYS = frozenset({
     "source", "platform", "provider", "model", "api_mode", "profile", "env", "turn_id",
     "api_request_id", "session_id", "trace_id", "parentObservationId",
     "tool_name", "tool_call_id", "skill",
 })
+_IDENTITY_SOURCES = {
+    "hermes_provider_requested": ("request_hook_route",),
+    "hermes_model_requested": ("request_hook_model",),
+    "hermes_provider_effective": ("response_upstream",),
+    "hermes_model_effective": ("request_body", "response_model"),
+}
+_USAGE_SOURCES = ("response_usage", "presence_summary", "hermes_summary", "unavailable")
+_METRIC_STATUSES = ("reported", "unavailable", "invalid")
+_COUNT_TEXT = re.compile(r"0|[1-9][0-9]{0,15}")
+_ESTIMATE_TEXT = re.compile(r"(?:0|[1-9][0-9]{0,127})(?:\.[0-9]+)?")
 _LEVELS = frozenset({"DEBUG", "DEFAULT", "WARNING", "ERROR"})
 
 
@@ -55,29 +75,57 @@ def _timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _identifier(value: Any) -> str | None:
-    if (isinstance(value, str) and _IDENTIFIER.fullmatch(value)
-            and not _SECRET_PREFIX.search(value)
-            and not re.search(r"(?i)(password|secret|api[_-]?key|token=)", value)):
-        return value
-    return None
-
-
 def _safe_metadata(value: Any) -> dict[str, str]:
     if not isinstance(value, dict):
         return {}
-    return {
-        key: safe for key, raw in value.items()
-        if key in _METADATA_KEYS and (safe := _identifier(raw)) is not None
+    metadata = {
+        key: safe for key in _METADATA_KEYS
+        if (safe := (_identity_label if key in ("provider", "model") else _identifier)(
+            dict.get(value, key))) is not None
     }
+    for key, allowed_sources in _IDENTITY_SOURCES.items():
+        source_key = f"{key}_source"
+        source = dict.get(value, source_key)
+        label = _identity_label(dict.get(value, key))
+        if label and type(source) is str and source in allowed_sources:
+            metadata[key], metadata[source_key] = label, source
+
+    usage_source = dict.get(value, "hermes_usage_source")
+    if type(usage_source) is str and usage_source in _USAGE_SOURCES:
+        metadata["hermes_usage_source"] = usage_source
+    for field in (*_STANDARD_USAGE_FIELDS, *_DETAIL_USAGE_FIELDS, "estimated_cost"):
+        key = f"hermes_{field}"
+        status_key = f"{key}_status"
+        status = dict.get(value, status_key)
+        if type(status) is not str or status not in _METRIC_STATUSES:
+            continue
+        if status == "reported" and field not in _STANDARD_USAGE_FIELDS:
+            value_key = f"{key}_usd" if field == "estimated_cost" else key
+            raw = dict.get(value, value_key)
+            if type(raw) is not str:
+                continue
+            if field == "estimated_cost":
+                if len(raw) > 128 or not _ESTIMATE_TEXT.fullmatch(raw):
+                    continue
+            elif not _COUNT_TEXT.fullmatch(raw) or int(raw) > _MAX_USAGE_COUNT:
+                continue
+            metadata[value_key] = raw
+        metadata[status_key] = status
+    return metadata
 
 
 def _safe_label(value: Any) -> str | None:
-    if not isinstance(value, str):
+    """Do not persist profile, tool, role, or advisor text merely because it looks like a key."""
+    if not isinstance(value, str) or len(value) > _MAX_NAME_LENGTH:
         return None
-    value = value.strip()
-    if _SAFE_NAME.fullmatch(value) and not _SECRET_PREFIX.search(value):
+    if value in _SAFE_NAMES or _LLM_CALL_NAME.fullmatch(value):
         return value
+    # Span roles and advisor labels have no dedicated legacy event type. Keep
+    # their category without copying any of the caller-supplied suffix.
+    if value.startswith("Subagent: "):
+        return "Hermes subagent"
+    if value.startswith("MoA advisor: "):
+        return "MoA advisor"
     return None
 
 
@@ -93,11 +141,13 @@ def _safe_usage(value: Any) -> dict[str, int] | None:
     for source, target in (("input", "input"), ("input_tokens", "input"),
                            ("output", "output"), ("output_tokens", "output")):
         count = value.get(source)
-        if type(count) is int and count >= 0:
+        if type(count) is int and 0 <= count <= _MAX_USAGE_COUNT:
             usage[target] = count
     result = {key: usage[key] for key in ("input", "output") if key in usage}
     if "input" in result and "output" in result:
-        result["total"] = result["input"] + result["output"]
+        total = result["input"] + result["output"]
+        if total <= _MAX_USAGE_COUNT:
+            result["total"] = total
     return result or None
 
 
@@ -339,7 +389,7 @@ class LegacyIngestionClient:
         safe_metadata = _safe_metadata(metadata)
         if safe_metadata:
             body["metadata"] = safe_metadata
-        safe_model = _identifier(model)
+        safe_model = _identity_label(model)
         if kind == "generation" and safe_model:
             body["model"] = safe_model
         if kind == "generation" and isinstance(model_parameters, dict):
@@ -453,6 +503,8 @@ class LegacyObservation:
                 usage = _safe_usage(kwargs["usage_details"])
                 if usage:
                     self._updates["usage"] = usage
+            if self._kind == "generation" and (model := _identity_label(kwargs.get("model"))):
+                self._updates["model"] = model
             level = kwargs.get("level")
             if isinstance(level, str) and level.upper() in _LEVELS:
                 self._updates["level"] = level.upper()

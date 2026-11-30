@@ -69,11 +69,23 @@ except ImportError:  # pragma: no cover - imported as a flat plugin package by H
         flush_legacy_delivery = None
 
 
+try:
+    from .telemetry import GenerationIdentity, Usage, project_usage
+except ImportError:  # pragma: no cover - flat plugin loader
+    from telemetry import GenerationIdentity, Usage, project_usage
+
+
+@dataclass(frozen=True)
+class PendingGeneration:
+    observation: Any
+    identity: GenerationIdentity = field(default_factory=GenerationIdentity)
+
+
 @dataclass
 class TraceState:
     trace_id: str
     root_span: Any
-    generations: dict[str, Any] = field(default_factory=dict)
+    generations: dict[str, PendingGeneration] = field(default_factory=dict)
     tools: dict[str, Any] = field(default_factory=dict)
     pending_tools_by_name: dict[str, list] = field(default_factory=dict)
     turn_tool_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -740,25 +752,45 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
 
 
 def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, api_mode: str = "",
-                    usage: Optional[dict] = None) -> tuple[dict[str, int], dict[str, float]]:
-    """Langfuse usage/cost maps from ``response.usage`` (post_llm_call) or, when ``usage``
-    is given (post_api_request), from that pre-built CanonicalUsage summary dict."""
-    raw_usage = getattr(response, "usage", None)
-    if usage is None and not raw_usage:
-        return {}, {}
+                    usage: Optional[dict] = None, projection: Usage | None = None) -> tuple[dict[str, int], dict[str, float]]:
+    """Legacy callback usage/cost; the current API hook does not use this price path."""
+    details: dict[str, int] = {}
     try:
         from agent.usage_pricing import CanonicalUsage, normalize_usage
 
-        canonical = normalize_usage(raw_usage, provider=provider, api_mode=api_mode) if usage is None else CanonicalUsage(
-            output_tokens=usage.get("output_tokens", 0) or usage.get("completion_tokens", 0),
-            request_count=usage.get("request_count", 1),
-            **{attr: usage.get(attr, 0) for attr in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")},
-        )
-        return _canonical_usage_and_cost(canonical, provider=provider, model=model, base_url=base_url)
-    except Exception as exc:  # pragma: no cover - fail-open
+        raw_usage = getattr(response, "usage", None)
+        if projection is None:
+            projection = (project_usage(raw_usage, source="response_usage", provider=provider, api_mode=api_mode)
+                          if usage is None else project_usage(usage, source="presence_summary"))
+        details = _projected_usage_details(projection)
+        fields = {name: getattr(projection, name) for _, name, _ in _USAGE_FIELDS}
+        if (projection.input_tokens.value is None or projection.output_tokens.value is None
+                or any(metric.status == "invalid" for metric in fields.values())):
+            return details, {}
+        counts = {name: metric.value or 0 for name, metric in fields.items()}
         if usage is None:
-            _debug(f"usage normalization failed: {exc}")
-        return {}, {}
+            # Preserve legacy raw billing context only when Hermes' buckets
+            # match the projected evidence. Its first-nonzero alias rule can
+            # otherwise price a bucket that the observation did not report.
+            canonical = normalize_usage(raw_usage, provider=provider, api_mode=api_mode)
+            if any(getattr(canonical, name) != count for name, count in counts.items()):
+                return details, {}
+        else:
+            canonical = CanonicalUsage(request_count=usage.get("request_count", 1), **counts)
+        _, costs = _canonical_usage_and_cost(canonical, provider=provider, model=model, base_url=base_url)
+        return details, costs
+    except Exception:  # pragma: no cover - fail-open
+        _debug("usage or legacy pricing projection failed")
+        return details, {}
+
+
+def _projected_usage_details(usage: Usage) -> dict[str, int]:
+    # Preserve the compatibility shape of optional SDK buckets; the typed
+    # projection still carries explicit cache zero separate from unavailable.
+    return {
+        key: value for key, field, _ in _USAGE_FIELDS
+        if (value := getattr(usage, field).value) is not None and (value or key in ("input", "output"))
+    }
 
 
 def _trace_tags(platform: str) -> list[str]:
@@ -858,14 +890,15 @@ def _start_child_observation(state: TraceState, *, name: str, as_type: str, inpu
 
 def _end_observation(observation: Any, *, output: Any = None, metadata: Optional[dict] = None,
                      usage_details: Optional[dict] = None, cost_details: Optional[dict] = None,
-                     level: Optional[str] = None, status_message: Optional[str] = None) -> None:
+                     level: Optional[str] = None, status_message: Optional[str] = None,
+                     model: Optional[str] = None) -> None:
     if observation is None:
         return
     with _failsafe("end observation"):
         update_kwargs = {**({} if output is None else {"output": output}),
                          **{k: v for k, v in (("metadata", metadata), ("usage_details", usage_details),
                                               ("cost_details", cost_details), ("level", level),
-                                              ("status_message", status_message)) if v}}
+                                              ("status_message", status_message), ("model", model)) if v}}
         if update_kwargs:
             observation.update(**update_kwargs)
         observation.end()
@@ -876,7 +909,8 @@ def _end_children(state: TraceState, *, include_subagents: bool = False) -> None
     # post_api_request / post_tool_call pop their entry on a normal finish, so a
     # generation or tool still here never got its response/result (interrupt,
     # exhausted retries, disconnect): mark it instead of closing it as a silent success.
-    for observation in (*state.generations.values(), *state.tools.values(), *pending):
+    generations = (entry.observation for entry in state.generations.values())
+    for observation in (*generations, *state.tools.values(), *pending):
         _end_observation(observation, level="ERROR",
                          status_message="Turn ended before this call's response/result was recorded.")
     for observation in (state.subagents.values() if include_subagents else ()):
@@ -968,7 +1002,7 @@ def _duration_meta(api_duration: Any) -> dict[str, Any]:
     return {"api_duration_s": round(api_duration, 3)} if api_duration and api_duration > 0 else {}
 
 
-def _pop_generation(task_key: str, api_call_count: Any) -> tuple[Optional[TraceState], Any]:
+def _pop_generation(task_key: str, api_call_count: Any) -> tuple[TraceState | None, PendingGeneration | None]:
     """Detach the open generation for one API call. Returns (state, generation); either may be None."""
     with _STATE_LOCK:
         state = _TRACE_STATE.get(task_key)
@@ -1050,11 +1084,15 @@ def on_pre_llm_request(*, task_id: str = "", session_id: str = "", platform: str
     if client is None:
         return
 
-    # The request body carries the model actually dispatched (mid-session
-    # switch, fallback, middleware rewrite) — prefer it over the agent attribute.
-    body_model = request["body"].get("model") if isinstance(request, dict) and isinstance(request.get("body"), dict) else None
-    if isinstance(body_model, str) and body_model:
-        model = body_model
+    # At request setup Hermes exposes the active attempt route, not
+    # necessarily the original turn configuration or the serving upstream.
+    try:
+        identity = GenerationIdentity.from_request(provider, model, request)
+    except Exception:
+        _debug("request identity projection failed")
+        identity = GenerationIdentity.from_request(provider, model, None)
+    provider = identity.provider_requested or ""
+    model = identity.model_effective or identity.model_requested or ""
 
     input_messages = _coerce_request_messages(request_messages=request_messages, messages=messages,
                                               conversation_history=conversation_history, user_message=user_message)
@@ -1072,18 +1110,20 @@ def on_pre_llm_request(*, task_id: str = "", session_id: str = "", platform: str
             api_mode=api_mode, messages=input_messages, client=client, turn_id=turn_id, api_request_id=api_request_id)
         previous = state.generations.pop(req_key, None)
         if previous is not None:
-            _end_observation(previous, level="WARNING",
+            _end_observation(previous.observation, level="WARNING",
                              status_message="Retried: no response was recorded for this attempt.")
         gen_metadata = {
-            "provider": provider, "platform": platform, "api_mode": api_mode, "base_url": safe_base_url,
+            "platform": platform, "api_mode": api_mode, "base_url": safe_base_url,
+            **identity.metadata(),
             "message_count": message_count, "approx_input_tokens": approx_input_tokens,
             **({"system_prompt_chars": system_chars} if system_chars else {}),
         }
-        state.generations[req_key] = _start_child_observation(
+        observation = _start_child_observation(
             state, name=f"LLM call {api_call_count}", as_type="generation",
             input_value=langfuse_input, metadata=gen_metadata, model=model,
             model_parameters={"api_mode": api_mode, "provider": provider},
         )
+        state.generations[req_key] = PendingGeneration(observation, identity)
 
 
 def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str = "", base_url: str = "",
@@ -1091,18 +1131,21 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      response: Any = None, api_duration: float = 0.0, finish_reason: str = "", usage: Any = None,
                      assistant_content_chars: int = 0, assistant_tool_call_count: int = 0,
                      assistant_response: Any = None, turn_id: str = "", api_request_id: str = "",
-                     response_model: Any = None, moa_references: Any = None, **_: Any) -> None:
+                     response_model: Any = None, moa_references: Any = None,
+                     _api_summary: bool = False, **_: Any) -> None:
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
         return
 
-    # The response echoes the model that actually served the request.
-    if isinstance(response_model, str) and response_model:
-        model = response_model
-
-    state, generation = _pop_generation(task_key, api_call_count)
-    if state is None or generation is None:
+    state, pending = _pop_generation(task_key, api_call_count)
+    if state is None or pending is None:
         return
+
+    identity = pending.identity
+    try:
+        identity = identity.from_response(response, response_model)
+    except Exception:
+        _debug("response identity projection failed")
 
     if moa_references:
         _emit_moa_reference_generations(state, client=client, references=moa_references)
@@ -1121,22 +1164,44 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
         state.turn_tool_calls.extend(output["tool_calls"])
     state.last_output = output
 
-    # post_api_request's ``response`` is a sanitized dict with no ``.usage``;
-    # gate on the attribute so the usage-dict fallback is actually reached.
-    if getattr(response, "usage", None) is not None:
-        usage_details, cost_details = _usage_and_cost(response, provider=provider, api_mode=api_mode, model=model, base_url=base_url)
-    elif isinstance(usage, dict) and usage:
-        usage_details, cost_details = _usage_and_cost(None, provider=provider, model=model, base_url=base_url, usage=usage)
-    else:
-        usage_details, cost_details = {}, {}
+    usage_details, cost_details = {}, {}
+    projection = Usage("unavailable")
+    try:
+        if _api_summary:
+            # This hook is passed Hermes' canonical summary, not raw provider
+            # fields or an explicit per-attempt estimate. Do not re-price it.
+            projection = project_usage(usage, source="hermes_summary")
+            usage_details = _projected_usage_details(projection)
+        elif (raw_usage := getattr(response, "usage", None)) is not None:
+            projection = project_usage(raw_usage, source="response_usage", provider=provider, api_mode=api_mode)
+            usage_details, cost_details = _usage_and_cost(
+                response, provider=provider, api_mode=api_mode, model=identity.model_effective or model,
+                base_url=base_url, projection=projection,
+            )
+        elif isinstance(usage, dict) and usage:
+            projection = project_usage(usage, source="presence_summary")
+            usage_details, cost_details = _usage_and_cost(
+                None, provider=provider, model=identity.model_effective or model, base_url=base_url, usage=usage,
+                projection=projection,
+            )
+    except Exception:
+        _debug("response usage projection failed")
 
     gen_metadata = {"tool_call_count": len(output.get("tool_calls", [])) or assistant_tool_call_count,
-                    **_duration_meta(api_duration), **({"finish_reason": finish_reason} if finish_reason else {})}
-    _end_observation(generation, output=output, usage_details=usage_details, cost_details=cost_details, metadata=gen_metadata)
+                    **_duration_meta(api_duration), **({"finish_reason": finish_reason} if finish_reason else {}),
+                    **identity.metadata(), **projection.metadata()}
+    _end_observation(
+        pending.observation, output=output, usage_details=usage_details, cost_details=cost_details,
+        metadata=gen_metadata, **({"model": identity.model_effective} if identity.model_effective else {}),
+    )
 
     has_tools = bool(getattr(assistant_message, "tool_calls", None)) if assistant_message else assistant_tool_call_count > 0
     if not has_tools and output.get("content"):
         _finish_trace(task_key, output=output)
+
+
+def on_post_api_request(**kwargs: Any) -> None:
+    on_post_llm_call(**kwargs, _api_summary=True)
 
 
 _SKILL_TOOLS = frozenset({"skill_view", "skill_manage", "skill_create", "skill_patch", "skill_edit"})
@@ -1242,7 +1307,7 @@ def on_api_request_error(*, task_id: str = "", session_id: str = "", api_call_co
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
         return
-    state, generation = _pop_generation(task_key, api_call_count)
+    state, pending = _pop_generation(task_key, api_call_count)
     if state is None:
         return
 
@@ -1257,7 +1322,8 @@ def on_api_request_error(*, task_id: str = "", session_id: str = "", api_call_co
         **_duration_meta(api_duration),
     }
 
-    if generation is not None:
+    if pending is not None:
+        generation = pending.observation
         with _failsafe("error-level update"):
             generation.update(level="ERROR", status_message=(error_type or "api_request_error")[:200])
         _end_observation(generation, metadata=error_metadata)
@@ -1364,7 +1430,7 @@ def register(ctx) -> None:
     # Both hook-name variants so the plugin works across Hermes versions:
     # *_api_request fire per API call (preferred); *_llm_call once per turn.
     hooks = (
-        ("pre_api_request", on_pre_llm_request), ("post_api_request", on_post_llm_call),
+        ("pre_api_request", on_pre_llm_request), ("post_api_request", on_post_api_request),
         ("api_request_error", on_api_request_error), ("pre_llm_call", on_pre_llm_call),
         ("post_llm_call", on_post_llm_call), ("pre_tool_call", on_pre_tool_call),
         ("post_tool_call", on_post_tool_call), ("on_session_finalize", on_session_finalize),

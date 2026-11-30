@@ -4,6 +4,7 @@ import importlib
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,6 +114,139 @@ def test_missing_usage_is_not_fabricated_and_invalid_levels_are_dropped():
     assert "usage" not in update
     assert update.get("level") is None
     assert "statusMessage" not in update
+
+
+@pytest.mark.parametrize("summary", [False, True], ids=["raw-attempt", "lossy-hermes-summary"])
+def test_legacy_attempt_projection_reaches_real_spool(monkeypatch, caplog, tmp_path, summary):
+    plugin = importlib.import_module("langfuse_fleet_plugin")
+    legacy = _legacy_module()
+    monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+    monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "metadata")
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "telemetry.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    monkeypatch.setattr(plugin, "_get_langfuse", lambda: client)
+    monkeypatch.setattr(plugin, "_TRACE_STATE", {})
+    key = {"task_id": "telemetry-spool", "api_call_count": 1}
+    marker = "fixture-private-payload@example.test"
+
+    with caplog.at_level("DEBUG"):
+        plugin.on_pre_llm_request(
+            **key, provider="anthropic", model="alias",
+            request={"body": {"model": "sent", "api_key": marker}},
+            request_messages=[{"role": "user", "content": marker}],
+        )
+        if summary:
+            plugin.on_post_api_request(
+                **key, provider="attempt-not-upstream", response_model="served",
+                response={"upstream_provider": "bedrock", "assistant_message": {"content": marker}},
+                usage={"input_tokens": 0, "output_tokens": 6, "cache_read_tokens": 0,
+                       "cache_write_tokens": 13, "reasoning_tokens": 0, "cost_usd": 42},
+                assistant_response=marker,
+            )
+        else:
+            plugin.on_post_llm_call(
+                **key, provider="anthropic", api_mode="anthropic_messages", response_model="served",
+                response=SimpleNamespace(provider="bedrock", usage={
+                    "input_tokens": 0, "output_tokens": 6, "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 13, "output_tokens_details": {"reasoning_tokens": float("inf")},
+                    "cost_usd": 42,
+                }), assistant_response=marker,
+            )
+
+    events = spool.claim_batch()
+    create = next(event["body"] for event in events if event["type"] == "generation-create")
+    update = next(event["body"] for event in events if event["type"] == "generation-update")
+    assert create["model"] == "sent"
+    assert update["model"] == "served"
+    assert update["usage"] == ({"output": 6} if summary else {"input": 0, "output": 6, "total": 6})
+    metadata = update["metadata"]
+    assert metadata["hermes_model_requested"] == "alias"
+    assert metadata["hermes_model_effective"] == "served"
+    assert metadata["hermes_model_effective_source"] == "response_model"
+    assert metadata["hermes_provider_requested"] == "anthropic"
+    assert metadata["hermes_provider_requested_source"] == "request_hook_route"
+    assert metadata["hermes_provider_effective"] == "bedrock"
+    assert metadata["hermes_provider_effective_source"] == "response_upstream"
+    assert metadata["hermes_usage_source"] == ("hermes_summary" if summary else "response_usage")
+    assert metadata["hermes_input_tokens_status"] == ("unavailable" if summary else "reported")
+    assert metadata["hermes_output_tokens_status"] == "reported"
+    assert metadata["hermes_cache_read_tokens_status"] == ("unavailable" if summary else "reported")
+    assert metadata.get("hermes_cache_read_tokens") == (None if summary else "0")
+    assert metadata["hermes_cache_write_tokens_status"] == "reported"
+    assert metadata["hermes_cache_write_tokens"] == "13"
+    assert metadata["hermes_reasoning_tokens_status"] == ("unavailable" if summary else "invalid")
+    assert "hermes_reasoning_tokens" not in metadata
+    assert not any(key.startswith("hermes_estimated_") for key in metadata)
+    for private in (marker, "cost_usd", "usageDetails", "costDetails"):
+        assert private not in repr(events)
+        assert private not in caplog.text
+
+
+@pytest.mark.parametrize(("estimate", "expected"), [
+    ("0.00325", "0.00325"), ("0", "0"), (None, None), ("-1", None), (True, None),
+    ("private-number-marker", None), ({"price": 2}, None), ("NaN", None), ("Infinity", None),
+    ("-Infinity", None), (float("nan"), None), (float("inf"), None), (float("-inf"), None),
+    ("1e10", None), ("1" * 129, None), ("0." + "0" * 128 + "1", None), ("١", None),
+])
+def test_legacy_spool_accepts_only_bounded_estimate_decimal(monkeypatch, caplog, tmp_path, estimate, expected):
+    legacy = _legacy_module()
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "estimate.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    generation = client.start_observation(trace_context={}, name="LLM call 1", as_type="generation")
+    generation.update(
+        cost_details={"total": 42}, metadata={
+            "hermes_estimated_cost_usd": estimate,
+            "hermes_estimated_cost_status": "reported" if estimate is not None else "unavailable",
+            "provider_cost": "42", "langfuse_calculated_cost": "43",
+        },
+    ).end()
+    update = next(event["body"] for event in spool.claim_batch() if event["type"] == "generation-update")
+    wanted = {"hermes_estimated_cost_usd": expected, "hermes_estimated_cost_status": "reported"} if expected else {}
+    if estimate is None:
+        wanted = {"hermes_estimated_cost_status": "unavailable"}
+    assert update.get("metadata", {}) == wanted
+    assert "cost_details" not in update and "costDetails" not in update
+    assert "private-number-marker" not in repr(update) and "private-number-marker" not in caplog.text
+
+
+def test_legacy_spool_rejects_identity_and_status_markers_before_persistence(monkeypatch, caplog, tmp_path):
+    legacy = _legacy_module()
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "identity.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    generation = client.start_observation(
+        trace_context={}, name="LLM call 1", as_type="generation", model="route/sk-private-marker",
+        metadata={"hermes_model_requested": "person@example.test",
+                  "hermes_model_requested_source": "request_hook_model"},
+    )
+    generation.update(
+        model="http://person:private@fixture.invalid",
+        metadata={"provider": "person@example.test", "model": "route/sk-private-marker",
+                  "hermes_provider_effective": "http://person:private@fixture.invalid",
+                  "hermes_provider_effective_source": "request_hook_route",
+                  "hermes_model_effective": "org/served",
+                  "hermes_model_effective_source": "private-status-marker",
+                  "hermes_cache_read_tokens": "private-status-marker",
+                  "hermes_cache_read_tokens_status": "reported",
+                  "hermes_cache_write_tokens": "19",
+                  "hermes_cache_write_tokens_status": "invalid",
+                  "hermes_usage_source": "private-status-marker"},
+    ).end()
+
+    events = spool.claim_batch()
+    create = next(event["body"] for event in events if event["type"] == "generation-create")
+    update = next(event["body"] for event in events if event["type"] == "generation-update")
+    assert "model" not in create and "model" not in update
+    assert "metadata" not in create
+    assert update["metadata"] == {"hermes_cache_write_tokens_status": "invalid"}
+    for marker in ("person@example.test", "route/sk-private-marker", "person:private", "private-status-marker"):
+        assert marker not in repr(events)
+        assert marker not in caplog.text
 
 
 def test_partial_success_retries_only_failed_event_with_same_event_id(monkeypatch):
@@ -339,6 +473,84 @@ def test_legacy_trace_keeps_profile_name_and_user_id():
     trace = _events(api)[0]["body"]
     assert trace["name"] == "Hermes turn [ragnar]"
     assert trace["userId"] == "ragnar"
+
+
+def test_legacy_rejects_arbitrary_names_before_spool_and_logs(monkeypatch, caplog, tmp_path):
+    legacy = _legacy_module()
+    # Keep the events pending so the assertion inspects the actual durable payloads.
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    api = _API()
+    spool = legacy.FleetSpool(tmp_path / "names.db")
+    client = legacy.LegacyIngestionClient(api, spool=spool)
+    private_marker = "private-name-marker@example.test"
+
+    with caplog.at_level("DEBUG", logger=legacy.__name__):
+        root = client.start_observation(
+            trace_context={}, name=f"Hermes turn [{private_marker}]", as_type="chain")
+        root.start_observation(name=f"LLM call {private_marker}", as_type="generation")
+        root.start_observation(name=f"Tool: {private_marker}", as_type="tool")
+
+    events = client._spool.claim_batch()
+    serialized = repr(events)
+    assert [event["body"]["name"] for event in events] == [
+        "Hermes turn", "Hermes turn", "Hermes generation", "Hermes tool",
+    ]
+    assert private_marker not in serialized
+    assert private_marker not in caplog.text
+
+
+@pytest.mark.parametrize("name", [
+    "Hermes turn", "Hermes generation", "Hermes tool", "Hermes subagent", "Hermes observation",
+    "Hermes turn [ragnar]", "Hermes turn [unknown]", "LLM call 1", "LLM call 999",
+    "Tool: terminal", "Tool: skill_view", "Tool: skill_route",
+])
+def test_legacy_safe_name_accepts_closed_operational_labels(name):
+    legacy = _legacy_module()
+    assert legacy._safe_label(name) == name
+
+
+@pytest.mark.parametrize(("label", "as_type", "root", "expected_names"), [
+    pytest.param("Hermes turn [fixture.private-profile]", "chain", True,
+                 ["Hermes turn", "Hermes turn"], id="profile-shaped-suffix"),
+    pytest.param("Tool: sk-test-fixture-only", "tool", False,
+                 ["Hermes tool"], id="credential-shaped-tool-suffix"),
+    pytest.param("Tool: fixture.private-tool", "tool", False,
+                 ["Hermes tool"], id="custom-tool-suffix"),
+    pytest.param("Subagent: fixture-private-role", "span", False,
+                 ["Hermes subagent"], id="subagent-role-suffix"),
+    pytest.param("MoA advisor: fixture-private-advisor", "generation", False,
+                 ["MoA advisor"], id="advisor-suffix"),
+    pytest.param("LLM call 1000", "generation", False,
+                 ["Hermes generation"], id="ordinal-over-limit"),
+    pytest.param("LLM call " + "7" * 1000, "generation", False,
+                 ["Hermes generation"], id="oversized-ordinal"),
+])
+def test_legacy_canonicalizes_untrusted_labels_before_spool_and_logs(
+        monkeypatch, caplog, tmp_path, label, as_type, root, expected_names):
+    legacy = _legacy_module()
+    # Keep the rows pending in the real SQLite spool for inspection.
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "names.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+
+    with caplog.at_level("DEBUG", logger=legacy.__name__):
+        if root:
+            client.start_observation(trace_context={}, name=label, as_type=as_type)
+        else:
+            parent = client.start_observation(trace_context={}, name="Hermes turn", as_type="chain")
+            parent.start_observation(name=label, as_type=as_type)
+
+    events = spool.claim_batch()
+    names = [event["body"]["name"] for event in (events if root else events[2:])]
+    assert names == expected_names
+    assert all(len(name) <= 80 for name in names)
+    assert label not in caplog.text
+    suffix = label.rsplit(" ", 1)[-1].strip("[]")
+    if not suffix.isdecimal():  # Short numbers can occur in unrelated IDs or timestamps.
+        assert suffix not in repr(events)
+        assert suffix not in caplog.text
 
 
 def test_legacy_full_capture_includes_trace_io(monkeypatch):
