@@ -197,6 +197,7 @@ def _failsafe(label: str):
 _CAPTURE_MODES = ("metadata", "sanitized", "full")
 _DEFAULT_CAPTURE_MODE = "sanitized"
 _warned_invalid_capture = False
+_warned_legacy_full_capture = False
 
 
 def _capture_mode() -> str:
@@ -210,11 +211,27 @@ def _capture_mode() -> str:
     if not _warned_invalid_capture:
         _warned_invalid_capture = True
         logger.warning(
-            "Langfuse plugin: invalid HERMES_LANGFUSE_CAPTURE=%r, falling back "
-            "to %r (valid: %s)",
-            value, _DEFAULT_CAPTURE_MODE, ", ".join(_CAPTURE_MODES),
+            "Langfuse plugin: invalid HERMES_LANGFUSE_CAPTURE setting; falling back "
+            "to %r (valid: %s)", _DEFAULT_CAPTURE_MODE, ", ".join(_CAPTURE_MODES),
         )
     return _DEFAULT_CAPTURE_MODE
+
+
+def _effective_capture_mode() -> str:
+    """Keep legacy REST content sanitized even if a profile requests ``full``."""
+    global _warned_legacy_full_capture
+    transport = _transport_mode()
+    configured = _env("HERMES_LANGFUSE_CAPTURE").lower()
+    # Preserve the legacy adapter's historical content-free default and invalid-setting fallback.
+    if transport == "legacy" and (not configured or configured not in _CAPTURE_MODES):
+        return "metadata"
+    mode = _capture_mode()
+    if transport == "legacy" and mode == "full":
+        if not _warned_legacy_full_capture:
+            _warned_legacy_full_capture = True
+            logger.warning("Langfuse plugin: legacy transport limits full capture to sanitized mode")
+        return "sanitized"
+    return mode
 
 
 def _redact_secrets(value: str) -> str:
@@ -245,7 +262,8 @@ def _describe_content(value: Any) -> Any:
     return {"omitted": True, **(shape or {"type": type(value).__name__})}
 
 
-def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_result_of: Optional[tuple] = None) -> Any:
+def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_result_of: Optional[tuple] = None,
+                     capture_mode_override: Optional[str] = None) -> Any:
     """Apply the active capture mode to a CONTENT value.
 
     Only prompt/response text, tool arguments and tool results are content;
@@ -254,15 +272,16 @@ def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_resul
     parsed first so a read_file payload can be collapsed to a preview keyed by
     the call's ``args``.
     """
-    if _transport_mode() == "legacy":
-        return None
-    if _capture_mode() == "metadata":
+    mode = capture_mode_override or _effective_capture_mode()
+    if mode == "metadata":
+        if _transport_mode() == "legacy":
+            return None
         return _describe_content(value)
     if tool_result_of is not None:
         tool_name, args = tool_result_of
         value = _maybe_parse_json_string(value) if isinstance(value, str) else value
         value, parse_json_strings = _normalize_payload(value, tool_name=tool_name, args=args), True
-    return _safe_value(value, parse_json_strings=parse_json_strings)
+    return _safe_value(value, parse_json_strings=parse_json_strings, capture_mode=capture_mode_override)
 
 
 # Sentinel: "_get_langfuse() has tried and failed". Tests reset by reloading
@@ -506,7 +525,7 @@ def _state_for_turn(turn_id: str) -> Optional[TraceState]:
     return next((state for key, state in _TRACE_STATE.items() if key.endswith(suffix)), None)
 
 
-def _truncate_text(value: str, max_chars: int) -> Any:
+def _truncate_text(value: str, max_chars: int, *, capture_mode: Optional[str] = None) -> Any:
     # The SDK decodes data:*;base64 strings as media; a truncated one is
     # invalid base64 and logs noisily, so redact the whole URI instead.
     prefix = value[:200].lower()
@@ -515,7 +534,7 @@ def _truncate_text(value: str, max_chars: int) -> Any:
         media_type = header[5:].split(";", 1)[0] if header.startswith("data:") else ""
         return {"type": "data_uri", "media_type": media_type or None, "omitted": True, "length": len(value)}
     # Redact BEFORE truncating so a secret straddling the cut cannot leak.
-    if _capture_mode() == "sanitized":
+    if (capture_mode or _effective_capture_mode()) == "sanitized":
         value = _redact_secrets(value)
     over = len(value) - max_chars
     return value if over <= 0 else value[:max_chars] + f"... [truncated {over} chars]"
@@ -594,7 +613,8 @@ def _resolve_max_depth(configured_depth: str) -> int:
 
 
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
-                parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
+                parse_json_strings: bool = False, max_depth: Optional[int] = None,
+                capture_mode: Optional[str] = None) -> Any:
     max_chars = max_chars if max_chars is not None else int(_env("HERMES_LANGFUSE_MAX_CHARS", "12000") or "12000")
     if max_depth is None:
         max_depth = _resolve_max_depth(_env("HERMES_LANGFUSE_MAX_DEPTH", "4") or "4")
@@ -604,10 +624,12 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         return value
     if isinstance(value, bytes):
         return {"type": "bytes", "len": len(value)}
-    recurse = lambda v, d: _safe_value(v, max_chars=max_chars, depth=d, parse_json_strings=parse_json_strings, max_depth=max_depth)
+    recurse = lambda v, d: _safe_value(v, max_chars=max_chars, depth=d,
+                                       parse_json_strings=parse_json_strings, max_depth=max_depth,
+                                       capture_mode=capture_mode)
     if isinstance(value, str):
         parsed = _maybe_parse_json_string(value) if parse_json_strings else value
-        return recurse(parsed, depth) if parsed is not value else _truncate_text(value, max_chars)
+        return recurse(parsed, depth) if parsed is not value else _truncate_text(value, max_chars, capture_mode=capture_mode)
     if isinstance(value, dict):
         normalized = _normalize_payload(value)
         if normalized is not value:
@@ -615,16 +637,24 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         # Parsed JSON loses the key context the text redactor keys on: as text,
         # '"access_token": "<opaque>"' is masked, the bare value is not.
         from agent.redact import is_secret_field_name
-        mask = _capture_mode() == "sanitized"
-        # Any scalar but bool/None: {"password": 123456} parses to an int.
-        return {str(k): "[REDACTED]" if mask and isinstance(v, (str, int, float)) and not isinstance(v, bool)
-                and v != "" and is_secret_field_name(k) else recurse(v, depth + 1)
-                for k, v in list(value.items())[:50]}
+        mask = (capture_mode or _effective_capture_mode()) == "sanitized"
+        # Preserve the key context and redact the whole value, including containers:
+        # recursively visiting a list/dict under a secret key can lose that context.
+        normalized = {}
+        for key, item in list(value.items())[:50]:
+            safe_key = str(key)
+            secret_value = (item is not None and not isinstance(item, bool)
+                            and not (isinstance(item, str) and item == ""))
+            normalized[safe_key] = (
+                "[REDACTED]" if mask and secret_value and is_secret_field_name(safe_key)
+                else recurse(item, depth + 1)
+            )
+        return normalized
     if isinstance(value, (list, tuple, set)):
         return [recurse(v, depth + 1) for v in list(value)[:50]]
     if hasattr(value, "__dict__"):
         return recurse(vars(value), depth + 1)
-    return _truncate_text(repr(value), max_chars)
+    return _truncate_text(repr(value), max_chars, capture_mode=capture_mode)
 
 
 def _coerce_request_messages(*, request_messages: Any = None, messages: Any = None,
@@ -831,7 +861,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,
-        "capture_mode": "metadata" if getattr(client, "is_legacy_ingestion", False) else _capture_mode(),
+        "capture_mode": _effective_capture_mode(),
         "profile": profile, **({"env": env_name} if env_name else {}), **kanban,
     }
     # Tags keep the profile and environment filterable in the Langfuse UI and feed the

@@ -190,11 +190,15 @@ mode.
 |------|----------|
 | `metadata` | No content. Each content field is replaced by a shape/size stub (`{"omitted": true, "type": "text", "chars": N}`). |
 | `sanitized` | **(default)** Content is exported after secret-pattern redaction (API keys, tokens, JWTs, private keys, `password=`-style assignments) and truncation. Redaction runs *before* truncation. |
-| `full` | Raw content, truncated only. Explicit opt-in: traces will contain whatever passed through the conversation, including injected memory and file contents. |
+| `full` | On OTLP, raw content is truncated only. On the legacy REST transport, `full` is constrained to sanitized behavior and cannot disable credential redaction. |
 
 The active mode is recorded on every trace as `metadata.capture_mode`. `sanitized` is pattern-based
-defense in depth, not a DLP guarantee. For personal sessions or shared Langfuse projects, prefer
-`metadata`.
+defense in depth, not a DLP guarantee. It retains ordinary conversation text, system prompts, tool
+arguments, and tool results; credential-like values are redacted, including nested secret fields.
+Capture remains bounded: default 12,000 characters per value, depth 4, at most 50 map/list items, the
+latest 12 messages, read-file previews, and omitted base64/data-URI payloads. The legacy transport
+defaults to `metadata` when this setting is unset; set it explicitly to `sanitized` to opt in. For
+personal sessions or shared Langfuse projects, prefer `metadata`.
 
 ## Langfuse v2 REST compatibility (opt-in)
 
@@ -204,9 +208,10 @@ default path again. An unrecognized value disables tracing rather than guessing 
 Restart Hermes after changing this setting.
 
 The legacy transport uses the installed SDK's low-level REST client and `/api/public/ingestion`;
-it does not initialize the SDK's high-level OTLP resource manager. This transport is always
-metadata-only, regardless of `HERMES_LANGFUSE_CAPTURE`: it omits prompts, completions, tool
-arguments/results, arbitrary metadata, free-form names, status messages, and cost details. It keeps
+it does not initialize the SDK's high-level OTLP resource manager. With `metadata`, it omits prompts,
+completions, and tool payloads. With `sanitized`, it retains bounded conversation/system/tool content
+after credential redaction before spool persistence. `full` is also sanitized on this transport.
+Arbitrary metadata, free-form names, status messages, and cost details remain omitted. It keeps
 bounded validated profile/platform/provider/model identifiers, trace/session/parent correlation,
 event timing and error levels, and only non-negative integer input/output/total token counts when
 present. Langfuse v2 does not receive newer `usageDetails` or `costDetails` fields. The event union

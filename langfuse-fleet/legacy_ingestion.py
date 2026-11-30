@@ -130,8 +130,21 @@ def _safe_label(value: Any) -> str | None:
 
 
 def _capture_enabled() -> bool:
-    """Legacy transport carries content only when the profile opts into sanitized/full."""
-    return os.environ.get("HERMES_LANGFUSE_CAPTURE", "metadata").strip().lower() in ("sanitized", "full")
+    """Legacy REST stores content only after the plugin resolves it as sanitized."""
+    mode = os.environ.get("HERMES_LANGFUSE_CAPTURE", "metadata").strip().lower()
+    return mode in ("sanitized", "full")
+
+
+def _safe_content(value: Any) -> Any:
+    """Sanitize and bound content at the last boundary before spool persistence."""
+    if value is None or not _capture_enabled():
+        return None
+    try:
+        from . import _capture_content
+        return _capture_content(value, parse_json_strings=True, capture_mode_override="sanitized")
+    except Exception:
+        # Redaction, normalization, and truncation failures must never pass raw content.
+        return None
 
 
 def _safe_usage(value: Any) -> dict[str, int] | None:
@@ -358,7 +371,9 @@ class LegacyIngestionClient:
         if profile:
             trace_body["userId"] = "ragnar" if profile == "default" else profile
         if _capture_enabled() and input is not None:
-            trace_body["input"] = input
+            safe_input = _safe_content(input)
+            if safe_input is not None:
+                trace_body["input"] = safe_input
         self._enqueue("trace-create", trace_body)
         return self._observation(trace_id, None, as_type, metadata=safe_metadata,
                                  model=model, created=created, root=True, name=name, input=input)
@@ -380,10 +395,10 @@ class LegacyIngestionClient:
             "startTime": created or _timestamp(),
         }
         if _capture_enabled():
-            if input is not None:
-                body["input"] = input
-            if output is not None:
-                body["output"] = output
+            if input is not None and (safe_input := _safe_content(input)) is not None:
+                body["input"] = safe_input
+            if output is not None and (safe_output := _safe_content(output)) is not None:
+                body["output"] = safe_output
         if parent_id:
             body["parentObservationId"] = parent_id
         safe_metadata = _safe_metadata(metadata)
@@ -483,7 +498,8 @@ class LegacyObservation:
         body: dict[str, Any] = {"id": self._trace_id}
         for key in ("input", "output"):
             if key in kwargs and kwargs[key] is not None:
-                body[key] = kwargs[key]
+                if (safe_value := _safe_content(kwargs[key])) is not None:
+                    body[key] = safe_value
         if len(body) > 1:
             self._client._enqueue("trace-update", body)
 
@@ -494,7 +510,8 @@ class LegacyObservation:
             if _capture_enabled():
                 for key in ("input", "output"):
                     if key in kwargs and kwargs[key] is not None:
-                        self._updates[key] = kwargs[key]
+                        if (safe_value := _safe_content(kwargs[key])) is not None:
+                            self._updates[key] = safe_value
             if "metadata" in kwargs:
                 safe_metadata = _safe_metadata(kwargs["metadata"])
                 if safe_metadata:

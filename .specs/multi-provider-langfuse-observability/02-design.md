@@ -1,13 +1,13 @@
 # Multi-Provider Langfuse Observability — Technical Design
 
-**Status: Approved for Phase 3 implementation (human approval recorded 2026-11-29)**
+**Status: Approved for Phase 3 implementation and scoped DEV/PROD activation (authorization recorded 2026-11-30)**
 **Phase:** SDD Phase 2 (HOW)
-**Specification:** `01-spec.md` (Phase 1 and Phase 2 approvals recorded; DEV implementation authorized)
-**As of:** 2026-11-29
+**Specification:** `01-spec.md` (identity/usage scope plus later sanitized-content authorization)
+**As of:** 2026-11-30
 
 ## 1. Design Summary
 
-Extend the existing standalone `langfuse-fleet` plugin at the hook-to-generation boundary. Keep provider normalization local to the plugin, preserve source-field presence separately from numeric values, and serialize only fields accepted by the selected transport. Do not change Hermes core, the sibling `langfuse/` plugin, plugin identity, SDK pin, transport default, spool lifecycle, or operator content-capture setting.
+Extend the existing standalone `langfuse-fleet` plugin at the hook-to-generation boundary. Keep provider normalization local to the plugin, preserve source-field presence separately from numeric values, and serialize only fields accepted by the selected transport. For explicitly authorized content capture, reuse the plugin's bounded sanitizer before legacy spool persistence; on legacy transport, `full` is capped at `sanitized` so credentials cannot bypass redaction. Do not change Hermes core, the sibling `langfuse/` plugin, plugin identity, SDK pin, transport default, or spool lifecycle.
 
 The production compatibility constraint is Langfuse **2.95.11**: the historical rollout evidence records health `200` but OTLP ingestion `404`; the proven delivery path is the SDK 4.15.2 low-level legacy REST adapter at `/api/public/ingestion`. The plugin must continue to use the explicitly selected transport. It must not infer server capability or switch transport automatically.
 
@@ -17,8 +17,8 @@ Hermes pre-request hook ── requested identity + dispatched request ─┐
 Hermes post-response hook ── effective identity + raw usage ───────┘
        │
        ▼
-fleet-local identity/usage projection (preserve presence + provenance)
-       │ metadata allowlist; no new content capture
+fleet-local identity/usage + bounded sanitized content projection
+       │ metadata allowlist; content redaction before legacy spool
        ▼
 existing observation API ── selected transport
        ├─ OTLP SDK path (contract-only tests; no v2.95.11 delivery claim)
@@ -94,7 +94,7 @@ The legacy adapter currently drops `cost_details`; this design does not route es
 
 The existing legacy adapter's `_METADATA_KEYS`, `_identifier`, `_safe_metadata`, and `_safe_usage` are the egress boundary. Extend this boundary only with enumerated provider/usage status and estimated-credit keys. Values must be bounded, scalar strings matching constrained identifier/numeric formats; reject nested objects, arbitrary metadata, secret-like substrings, URL credentials, and malformed numeric text. Apply filtering before the event enters the spool. Do not add fallback paths that persist raw hook dictionaries.
 
-The new fields are metadata-only. They do not alter the profile's current content capture mode, and they must not cause prompt/completion/tool payloads to appear in metadata, spool rows, or log lines. Existing content capture remains governed by `HERMES_LANGFUSE_CAPTURE`; provider identity and numeric accounting remain subject to the dedicated metadata allowlist in every mode. Telemetry errors remain fail-open and logs remain content-free.
+Provider identity and numeric accounting remain subject to the dedicated metadata allowlist in every mode. Content payloads remain governed by `HERMES_LANGFUSE_CAPTURE`: `metadata` omits payloads; `sanitized` keeps ordinary conversation/system/tool content while redacting credentials and nested secret fields; legacy `full` is constrained to sanitized behavior. Preserve the sanitizer bounds (12,000 chars/value by default, depth 4, at most 50 map/list entries, last 12 messages, and tool-result normalization). The legacy adapter must accept only sanitized content before spool insertion; sanitizer failure drops content rather than passing raw content. Telemetry errors remain fail-open and logs remain content-free.
 
 ### 4.2 Legacy v2 REST schema
 
@@ -122,14 +122,14 @@ The eventual Phase 3 task breakdown should scope implementation to these files; 
 |---|---|
 | `langfuse-fleet/telemetry.py` (new) | Typed presence-aware projection, identity provenance, finite-number and cache-direction normalization |
 | `langfuse-fleet/__init__.py` | Snapshot request-side identity before model rewrite, carry generation context, resolve only explicit effective response fields, pass projected telemetry to observation updates |
-| `langfuse-fleet/legacy_ingestion.py` | Narrow allowlist/validation for the approved metadata keys; preserve current v2 wire projection and content gate |
+| `langfuse-fleet/legacy_ingestion.py` | Narrow metadata allowlist and enforce safe, bounded content before any legacy event enters the spool |
 | `langfuse-fleet/tests/test_multi_provider_telemetry.py` (new) | Provider/API-mode fixtures and pure normalization tests for request/effective identities, cache direction, presence, zero, malformed and NaN credit |
 | `langfuse-fleet/tests/test_langfuse_plugin.py` | Hook correlation, fallback/retry, model provenance, and fail-open behavior at the existing hook seam |
-| `langfuse-fleet/tests/test_legacy_ingestion.py` | Allowlist, string/number formatting, redaction, and pre-spool privacy behavior |
+| `langfuse-fleet/tests/test_legacy_ingestion.py` | Allowlist, string/number formatting, nested credential redaction, bounds, and pre-spool privacy behavior |
 | `langfuse-fleet/tests/test_legacy_sdk_contract.py` | Wire allowlist, v2-supported usage only, metadata field preservation, no `usageDetails` / `costDetails`, no content leakage |
 | `.specs/multi-provider-langfuse-observability/03-tasks.md` | Phase 3 tasks and skill attribution, after this design is approved |
 
-Do not edit `langfuse/__init__.py`, `langfuse/legacy_ingestion.py`, Hermes core, installed plugin trees, runtime config, environment files, operational profiles, or server state within this feature.
+Do not edit `langfuse/__init__.py`, `langfuse/legacy_ingestion.py`, Hermes core, or unrelated profiles/services. The separately authorized rollout may change only existing DEV/PROD Langfuse capture environment settings and restart the affected Hermes services with rollback snapshots.
 
 ### Required deterministic cases
 
@@ -137,17 +137,17 @@ Do not edit `langfuse/__init__.py`, `langfuse/legacy_ingestion.py`, Hermes core,
 2. Cache-read and cache-write remain distinct in normalized values, output labels, and pricing provenance; absent cache data is unavailable, never ordinary input or the opposite cache dimension.
 3. Requested provider/model survive request-body rewrite and response-model override. Effective identity is emitted only with explicit evidence; provider-only fallback, model-only fallback, equal identities, absent values, retries, and MoA references are separate assertions.
 4. Cost/credit: separately fixture provider-reported cost, Hermes estimate/credit, and Langfuse-calculated cost provenance; only an explicitly supplied Hermes estimate is in scope for projection or serialization. For each supported estimate source shape test positive finite, explicit zero, absent, unsupported, negative, boolean, nonnumeric, otherwise malformed, `NaN`, positive infinity, and negative infinity. Only finite supplied Hermes estimates can produce the verified Hermes-estimate representation; provider-reported and Langfuse-calculated cost are not serialized or used as substitutes, and no case overwrites or claims the Langfuse-calculated cost field.
-5. Legacy serializer: emitted body keys remain within the current v2 event schema; status/identity metadata passes the allowlist; arbitrary keys, credentials, content markers, raw provider dictionaries, and unsupported cost/usage-details fields are absent from both serialized requests and spool records.
+5. Legacy serializer: emitted body keys remain within the current v2 event schema; status/identity metadata passes the allowlist; credentials and nested secret-field values are absent from serialized requests and spool records; ordinary content remains only under sanitized mode and within configured bounds. Arbitrary metadata, raw provider dictionaries, and unsupported cost/usage-details fields remain absent.
 6. Regression: bounded spool, stable event IDs, ACK/retry/expiry/recovery, timeout and blocked-transport tests retain their existing assertions; a failed telemetry conversion does not raise through a Hermes hook.
 7. OTLP mode: deterministic SDK-call tests verify selected-mode behavior and field projection only. No live or synthetic request is used to claim Langfuse 2.95.11 OTLP compatibility.
 
 ## 6. Implementation Phases, Migration, and Validation
 
-1. **Phase 2 approval (complete):** on 2026-11-29 the user explicitly approved this design and DEV implementation (“si dale”). This satisfies the Phase 2 gate for local work; it does not authorize a canary or production action.
+1. **Phase 2 approval (complete):** the identity/usage design was approved on 2026-11-29. On 2026-11-30 the user explicitly approved bounded sanitized content capture and activation in DEV and PROD; this later authorization expands the operational scope listed in `01-spec.md`.
 2. **Phase 3 task plan:** create `03-tasks.md` with one task per normalization/provenance seam, hook integration, legacy allowlist/wire contract, and verification package. Resolve and attribute the applicable skills before implementation. Keep each task test-first where a deterministic RED exists.
 3. **Phase 4 local implementation:** implement only in the listed `langfuse-fleet/` surfaces. Run focused tests after each task, then the full `langfuse-fleet` suite and standalone SDK wire contract with Hermes core on `PYTHONPATH`, pinned SDK 4.15.2, cache/bytecode disabled, and network isolation. Verify the complete supported transport set: legacy REST event serialization and OTLP SDK-call projection; do not infer v2.95.11 OTLP compatibility. Assert private content/name markers are absent from event bodies, spool records, and captured logs. Record exact commands and skip reasons.
 4. **Local candidate validation:** inspect final diff, verify allowlisted payloads and test evidence, confirm `git status` has no secrets/config/spool artifacts, and compare the resulting event schema with the existing v2 contract test. Do not run a remote canary as part of local validation.
-5. **Optional isolated canary:** separate authorization must name the exact DEV/PROD target, operation, and credential/session. Until then, no install, profile change, credential use, gateway restart, live send, or server read/write is authorized. PROD deployment additionally requires explicit production permission; this design grants none.
+5. **Authorized rollout:** snapshot current config, stage the verified plugin, set only the existing `HERMES_LANGFUSE_CAPTURE=sanitized` setting, restart only affected services, verify natural activity using metadata/boolean/length-only readback, and restore the snapshot on any regression. Do not create synthetic events or change server-side settings.
 
 ### Migration compatibility
 
@@ -155,8 +155,8 @@ This is an additive event-body change. No spool database schema migration is pla
 
 ## 7. Rollback and Failure Handling
 
-- Local rollback is a revert of only the approved `langfuse-fleet/` implementation commit(s); do not revert or overwrite unrelated worktree changes.
-- No server-side schema, credential, profile, gateway, or spool-schema rollback is needed because this design makes none of those changes.
+- Code rollback restores only the verified `langfuse-fleet/` implementation; operational rollback restores only pre-change capture environment settings and prior plugin files from protected snapshots. Do not revert or overwrite unrelated worktree changes.
+- No server-side schema, credential, gateway, or spool-schema change is planned. Preserve spool databases and pending records during rollback; do not delete spool files or assume pending count is zero.
 - For an authorized future canary, disable/remove only the isolated canary plugin/configuration using the separately approved runbook. Preserve its spool database and any pending records; do not delete spool files or assume pending count is zero. If restoring the prior plugin version, retain the same existing event ACK/retry ownership and inspect spool state before any migration.
 - On validation failure, stop the canary, keep the last known plugin/configuration snapshot, preserve pending spool data, and report whether each event was accepted, pending, retryable, or unknown. Never retry by changing event identity or claiming exactly-once semantics.
 - Any production rollback requires its own explicit authorization and target-specific procedure. No PROD action is authorized by this design draft.

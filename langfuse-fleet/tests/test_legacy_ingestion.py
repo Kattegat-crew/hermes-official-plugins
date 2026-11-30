@@ -96,6 +96,130 @@ def test_legacy_facade_emits_metadata_only_v2_events_with_parentage(monkeypatch)
     assert len({event["id"] for event in events}) == len(events)
 
 
+@pytest.mark.parametrize("capture_mode", ["sanitized", "full"])
+def test_legacy_facade_sanitizes_and_bounds_content_before_spool(monkeypatch, tmp_path, capture_mode):
+    plugin = importlib.import_module("langfuse_fleet_plugin")
+    legacy = _legacy_module()
+    monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+    monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", capture_mode)
+    monkeypatch.setenv("HERMES_LANGFUSE_MAX_CHARS", "64")
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "sanitized-content.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    credential = "sk-" + "b" * 40
+    prompt = "keep this ordinary prompt " + credential + " tail " + "x" * 100
+
+    root = client.start_observation(
+        trace_context={}, name="Hermes turn", as_type="chain",
+        input={"role": "user", "content": prompt, "access_token": credential}, metadata={},
+    )
+    generation = root.start_observation(
+        name="LLM call 1", as_type="generation",
+        input={"system": "keep system instructions", "password": credential},
+    )
+    generation.update(output={"content": "keep the assistant answer", "api_key": credential})
+    generation.end()
+    root.end()
+
+    events = spool.claim_batch()
+    serialized = repr(events)
+
+    assert "keep this ordinary prompt" in serialized
+    assert "keep system instructions" in serialized
+    assert "keep the assistant answer" in serialized
+    assert "[REDACTED]" in serialized
+    assert credential not in serialized
+    assert "[truncated" in serialized
+
+
+@pytest.mark.parametrize("capture_mode", ["sanitized", "full"])
+def test_legacy_redacts_nested_secret_containers_before_spool(monkeypatch, tmp_path, capture_mode):
+    legacy = _legacy_module()
+    monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+    monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", capture_mode)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "nested-secret-containers.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    marker = "opaque-synthetic-redaction-marker"
+
+    root = client.start_observation(
+        trace_context={}, name="Hermes turn", as_type="chain",
+        input={"password": [marker], "api_key": {"nested": marker}, "safe": "retain ordinary text"},
+        metadata={},
+    )
+    root.end()
+
+    serialized = repr(spool.claim_batch())
+    assert marker not in serialized
+    assert "retain ordinary text" in serialized
+
+
+def test_legacy_hooks_capture_conversation_system_prompt_and_tool_data_safely(monkeypatch, tmp_path):
+    plugin = importlib.import_module("langfuse_fleet_plugin")
+    legacy = _legacy_module()
+    monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+    monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    spool = legacy.FleetSpool(tmp_path / "hook-content.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+    monkeypatch.setattr(plugin, "_get_langfuse", lambda: client)
+    monkeypatch.setattr(plugin, "_TRACE_STATE", {})
+    credential = "sk-" + "c" * 40
+    key = {"task_id": "sanitized-hook", "session_id": "test-session", "api_call_count": 1}
+    tool_args = {"command": "retain safe tool argument", "api_key": credential}
+
+    plugin.on_pre_llm_request(
+        **key, provider="openai", model="gpt-test", api_mode="chat_completions",
+        request_messages=[{"role": "user", "content": "retain ordinary conversation"}],
+        system_prompt=f"retain system prompt {credential}",
+    )
+    plugin.on_pre_tool_call(**key, tool_name="terminal", args=tool_args, tool_call_id="tool-1")
+    plugin.on_post_tool_call(
+        **key, tool_name="terminal", args=tool_args,
+        result={"content": "retain tool result", "access_token": credential}, tool_call_id="tool-1",
+    )
+    plugin.on_post_llm_call(
+        **key, provider="openai", model="gpt-test", assistant_response=f"retain assistant output {credential}",
+    )
+
+    events = spool.claim_batch()
+    serialized = repr(events)
+
+    for retained in ("retain ordinary conversation", "retain system prompt", "retain safe tool argument",
+                     "retain tool result", "retain assistant output"):
+        assert retained in serialized
+    assert "[REDACTED]" in serialized
+    assert credential not in serialized
+
+
+def test_legacy_content_is_dropped_if_sanitizer_fails(monkeypatch, tmp_path):
+    plugin = importlib.import_module("langfuse_fleet_plugin")
+    legacy = _legacy_module()
+    monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+    monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "register", lambda client: None)
+    monkeypatch.setattr(legacy._DELIVERY_WORKER, "notify", lambda client: None)
+    monkeypatch.setattr(plugin, "_capture_content", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError()))
+    spool = legacy.FleetSpool(tmp_path / "redactor-failure.db")
+    client = legacy.LegacyIngestionClient(_API(), spool=spool)
+
+    root = client.start_observation(
+        trace_context={}, name="Hermes turn", as_type="chain",
+        input="must not survive sanitizer failure", metadata={},
+    )
+    root.end()
+
+    events = spool.claim_batch()
+    serialized = repr(events)
+    trace = next(event["body"] for event in events if event["type"] == "trace-create")
+
+    assert "must not survive sanitizer failure" not in serialized
+    assert "input" not in trace
+
+
 def test_missing_usage_is_not_fabricated_and_invalid_levels_are_dropped():
     legacy = _legacy_module()
     api = _API()

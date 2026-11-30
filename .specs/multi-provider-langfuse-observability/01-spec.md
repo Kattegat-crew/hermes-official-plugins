@@ -51,10 +51,10 @@ Relevant prior material: `.specs/langfuse-f1-recuperacion-y-diseno/01-spec.md`, 
 ### Out of scope
 
 - Changes to Hermes core, the official `langfuse` plugin, or other repositories.
-- Enabling or deploying the plugin on DEV or PROD, changing profiles, restarting services, changing credentials, or sending a live canary.
+- Changing profiles or restarting services outside the explicitly authorized DEV and PROD Langfuse activation.
 - Changing the Langfuse server/version, adding a service, or asserting unsupported server-side ingestion/readback behavior.
 - Adding dependencies or binaries, changing the SDK pin, or changing the existing transport default.
-- Capturing prompts, completions, tool arguments/results, secrets, or other content beyond the existing operator-configured capture policy.
+- Capturing unredacted secrets or content from profiles/projects outside the explicitly authorized DEV and PROD Langfuse projects; exporting captured data to another service or performing training is outside this change.
 - Promising that Langfuse's displayed cost equals Hermes' estimate or that the server calculates cost for every provider/model.
 - Branch synchronization, commit, push, pull request, or merge.
 
@@ -64,7 +64,7 @@ Relevant prior material: `.specs/langfuse-f1-recuperacion-y-diseno/01-spec.md`, 
 2. **Provider-aware usage:** For each supported provider, the recorded usage must preserve the source's documented meanings for input, output, cache-read, and cache-write quantities. Cache-read and cache-write must never be swapped or collapsed into a single undifferentiated cache quantity.
 3. **Unknown is not zero:** Missing, unsupported, malformed, or not-reported usage/cost/credit remains unavailable/unknown. It must not be fabricated as `0`. An explicitly reported zero remains a zero.
 4. **Cost and credit fidelity:** Preserve the distinction between Hermes' estimated cost/credit and any value Langfuse calculates or reports. A Hermes `NaN`/non-finite credit sentinel means unavailable, not zero; it must not be serialized as a numeric cost. Do not assert a Langfuse 2.95.11 field or calculation behavior without a verified contract.
-5. **Privacy and isolation:** Only approved identifiers, usage values, and explicitly approved metadata may leave the process. Existing content-capture settings remain authoritative for content; sensitive content and credentials must not appear in the spool, logs, or Langfuse event bodies as a side effect of the new fields. Provider/model labels remain subject to the existing safe-metadata policy.
+5. **Privacy and isolation:** Content capture is explicitly approved for conversations, system prompts, tool arguments, and tool results on the authorized DEV and PROD Langfuse projects. Capture must use `sanitized`, redact credential-like values and nested secret fields before spool persistence or export, preserve existing content bounds, and never log payloads. `metadata` remains content-free; `full` must not bypass redaction on legacy transport. Do not export to other services or claim training was performed. Provider/model labels remain subject to the existing safe-metadata policy.
 6. **Non-interference:** Telemetry failures, unsupported provider fields, or Langfuse unavailability must not block, fail, or alter a Hermes turn. Existing bounded spool/delivery behavior and transport selection remain intact.
 
 ## 5. Acceptance Criteria
@@ -77,9 +77,10 @@ Relevant prior material: `.specs/langfuse-f1-recuperacion-y-diseno/01-spec.md`, 
 - **AC6 — Destination contract:** Given the existing Langfuse 2.95.11 legacy REST destination, when an event is serialized, then only fields supported by a verified wire contract are sent. Tests must not encode an unsupported assumption that `usageDetails` is accepted or interpreted by Langfuse v2; unsupported details remain safely omitted or represented only through a separately verified contract.
 - **AC7 — Transport coverage:** Given each supported transport mode, when representative multi-provider usage is emitted, then the mode preserves the accepted identity/usage semantics where its verified destination contract permits, without implicit mode switching or regression to existing transport guarantees.
 - **AC8 — Provider/gateway test coverage:** Deterministic tests cover every declared supported source-provider and API/gateway mode, with provider and gateway/routing provenance tested separately where supplied. For each supported input/cache-read/cache-write usage field, test finite positive, explicit zero, absent/unsupported, negative, boolean, nonnumeric, other malformed, and non-finite values through each supported source shape. Verify cache-read versus cache-write semantics for the underlying provider and for gateway-mediated calls; do not infer that a gateway preserves, renames, or supplies a provider cache field without source evidence. A new provider or gateway mode is unsupported until its mapping and full value matrix are tested.
-- **AC9 — Privacy:** Given content markers, credential-like values, and unapproved metadata in provider inputs, when events are built and spooled, then no disallowed values appear in event bodies, spool records, or logs; allowlisting/redaction occurs before persistence and export.
+- **AC9 — Privacy:** Given credential-like values in plain text, nested structures, and JSON tool results, when sanitized events are built and spooled, then ordinary content is retained but credentials and secret-field values are redacted before persistence/export and never appear in logs. Metadata mode omits payloads. Full mode on legacy is constrained to sanitized behavior; tests reject any bypass.
 - **AC10 — Regression and resilience:** Existing plugin, attribution, legacy-ingestion, and spool tests continue to pass; a failed or unavailable transport does not block the Hermes turn or cause unknown values to be reported as zero.
-- **AC11 — No operational side effects:** Verification for this feature is local and deterministic until a separate authorization explicitly permits a canary. No DEV/PROD profile or service is modified as part of implementation by default.
+- **AC11 — Scoped operations:** The user explicitly authorized activation in DEV and PROD, changing only existing Langfuse capture configuration and restarting only affected Hermes services as necessary. No unrelated profiles/services, credentials, Langfuse server settings, external export, or synthetic test events are authorized.
+- **AC12 — Bounded sanitized content:** Preserve existing bounds (default 12,000 characters per value, depth 4, up to 50 map/list entries, last 12 messages, and file/base64/data-URI reductions); disclose these limits and never claim an untruncated conversation archive.
 
 ## 6. Milestones and Approval Gates
 
@@ -90,7 +91,7 @@ Relevant prior material: `.specs/langfuse-f1-recuperacion-y-diseno/01-spec.md`, 
 | M3 — Implementation and deterministic verification | Phase 3 tasks implement only the approved design; provider/transport contract tests and privacy/regression checks meet the acceptance criteria. |
 | M4 — Optional isolated canary | Only after separate explicit authorization for target, operation, and credentials/session; validate observed behavior without altering operational profiles or the production server. |
 
-**Approval record:** On 2026-11-29, the user explicitly approved this specification, the Phase 2 design, and continuing implementation in DEV (reply: “si dale”). This approval satisfies M1/M2 for local implementation only; it does not authorize a DEV/PROD canary, production changes, deployment, or credential use. The original draft/pending state is retained in the revision history and approval context; this document is not replacing or discarding the user-authored spec.
+**Approval record:** On 2026-11-29, the user approved the identity/usage specification and design. On 2026-11-30, the user explicitly extended scope to sanitized conversation, system-prompt, and tool-data capture in DEV and PROD and authorized scoped activation/restarts; unredacted secrets, external export, and training execution remain out of scope. The prior approval covered local implementation; this later approval covers the operational target.
 
 ## 7. Applicable Project Skills
 

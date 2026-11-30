@@ -1420,6 +1420,37 @@ class TestCaptureModes:
         assert set(obj["keys"]) == {"password", "path"}
         assert "hunter22" not in str(obj)
 
+    @pytest.mark.parametrize("capture_mode", ["sanitized", "full"])
+    def test_legacy_transport_captures_content_with_credentials_redacted(self, monkeypatch, capture_mode):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", capture_mode)
+        credential = "sk-" + "a" * 40
+
+        text = mod._capture_content(f"retain ordinary prompt text; api_key={credential}")
+        nested = mod._capture_content(
+            {"access_token": credential, "ordinary": "retain this tool argument"},
+            parse_json_strings=True,
+        )
+
+        assert "retain ordinary prompt text" in text
+        assert credential not in text
+        assert "retain this tool argument" in str(nested)
+        assert credential not in str(nested)
+        assert nested["access_token"] == "[REDACTED]"
+
+    def test_legacy_sanitized_capture_remains_bounded(self, monkeypatch):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_TRANSPORT", "legacy")
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        monkeypatch.setenv("HERMES_LANGFUSE_MAX_CHARS", "32")
+
+        out = mod._capture_content("ordinary content " + "x" * 100)
+
+        assert out.startswith("ordinary content ")
+        assert "[truncated" in out
+        assert len(out) < 100
+
     def test_metadata_mode_message_serialization_keeps_roles(self, monkeypatch):
         mod = self._fresh_plugin()
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "metadata")
